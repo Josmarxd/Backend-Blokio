@@ -1,6 +1,39 @@
 const ApiError = require('../utils/api-error');
 const { auth } = require('../config/firestore');
 const userRepository = require('../repository/user.repository');
+const pushNotificationService = require('./push-notification.service');
+const { broadcastGift, broadcastPresence } = require('../realtime');
+
+function repairUtf8Text(value) {
+  if (typeof value !== 'string') return value;
+  const replacements = new Map([
+    ['Ã¡', 'á'],
+    ['Ã©', 'é'],
+    ['Ã­', 'í'],
+    ['Ã³', 'ó'],
+    ['Ãº', 'ú'],
+    ['Ã±', 'ñ'],
+    ['Ã¼', 'ü'],
+    ['Ã§', 'ç'],
+    ['Ã€', 'À'],
+    ['Ã‰', 'É'],
+    ['Ã‘', 'Ñ'],
+    ['Ã“', 'Ó'],
+    ['Ãš', 'Ú'],
+    ['Â¿', '¿'],
+    ['Â¡', '¡'],
+    ['â€™', '’'],
+    ['â€œ', '“'],
+    ['â€“', '–'],
+    ['â€”', '—'],
+    ['â€¦', '…'],
+  ]);
+  let repaired = value;
+  for (const [broken, valid] of replacements) {
+    repaired = repaired.split(broken).join(valid);
+  }
+  return repaired;
+}
 
 const progressFields = [
   'bestScore',
@@ -220,7 +253,7 @@ function normalizeProfile(input) {
   }
 
   const normalized = {
-    profile: { username: username.trim(), avatarIndex },
+    profile: { username: repairUtf8Text(username.trim()), avatarIndex },
     progress: pickNonNegativeIntegers(progress, progressFields, 'progress'),
     inventory: normalizedInventory,
     settings: normalizedSettings,
@@ -274,6 +307,16 @@ async function getFriends(uid) {
   return await userRepository.getFriends(uid);
 }
 
+async function sendDailyGift(uid, friendUid) {
+  const gift = await userRepository.sendDailyGift(uid, friendUid);
+  broadcastGift(gift.recipientUid, {
+    senderUid: gift.senderUid,
+    coins: gift.coins,
+    balance: gift.balance,
+  });
+  return gift;
+}
+
 async function getFriendRequests(uid) {
   const [incoming, outgoing] = await Promise.all([
     userRepository.listIncomingRequests(uid),
@@ -306,8 +349,20 @@ async function sendFriendRequest(uid, input) {
   if (await userRepository.isFriend(uid, targetUser.uid)) {
     throw new ApiError(409, 'ALREADY_FRIENDS', 'Ese jugador ya está en tu lista de amigos.');
   }
+  if (await userRepository.isBlocked(uid, targetUser.uid)) {
+    throw new ApiError(403, 'USER_BLOCKED', 'No puedes enviar una solicitud a este jugador.');
+  }
 
-  return await userRepository.createFriendRequest(uid, targetUser.uid);
+  const request = await userRepository.createFriendRequest(uid, targetUser.uid);
+  if (request.created) {
+    await pushNotificationService.sendFriendRequest({
+      toUid: targetUser.uid,
+      fromUid: uid,
+      requestId: request.id,
+    });
+  }
+  const { created, ...response } = request;
+  return response;
 }
 
 async function acceptFriendRequest(uid, requestId) {
@@ -315,15 +370,76 @@ async function acceptFriendRequest(uid, requestId) {
   if (!result) {
     throw new ApiError(404, 'REQUEST_NOT_FOUND', 'La solicitud de amistad no existe o ya expiró.');
   }
+  await pushNotificationService.sendFriendAccepted({
+    toUid: result.friendUid,
+    fromUid: uid,
+    requestId,
+  });
   return result;
 }
 
 async function rejectFriendRequest(uid, requestId) {
-  return await userRepository.rejectFriendRequest(uid, requestId);
+  const result = await userRepository.rejectFriendRequest(uid, requestId);
+  if (!result) {
+    throw new ApiError(
+      404,
+      'REQUEST_NOT_FOUND',
+      'La solicitud de amistad ya no existe o fue eliminada.',
+    );
+  }
+  await pushNotificationService.sendFriendRequestRemoved({
+    toUid: result.otherUid,
+    fromUid: uid,
+    requestId,
+  });
+  return { success: true };
 }
 
 async function removeFriend(uid, friendId) {
-  return await userRepository.removeFriend(uid, friendId);
+  const result = await userRepository.removeFriend(uid, friendId);
+  if (!result) {
+    throw new ApiError(404, 'FRIEND_NOT_FOUND', 'Ese amigo ya no está en tu lista.');
+  }
+  await pushNotificationService.sendFriendRemoved({
+    toUid: result.friendUid,
+    fromUid: uid,
+    friendUid: uid,
+  });
+  return { success: true };
+}
+
+async function blockUser(uid, targetUid) {
+  const result = await userRepository.blockUser(uid, targetUid);
+  if (!result) {
+    throw new ApiError(404, 'USER_NOT_FOUND', 'Ese jugador ya no existe.');
+  }
+  await pushNotificationService.sendFriendRemoved({
+    toUid: targetUid,
+    fromUid: uid,
+    friendUid: uid,
+  });
+  return result;
+}
+
+async function reportUser(uid, targetUid, input) {
+  const allowedReasons = new Set([
+    'cheating',
+    'harassment',
+    'spam',
+    'inappropriate_name',
+    'other',
+  ]);
+  const reason = allowedReasons.has(input?.reason) ? input.reason : 'other';
+  const result = await userRepository.reportUser(
+    uid,
+    targetUid,
+    reason,
+    input?.message,
+  );
+  if (!result) {
+    throw new ApiError(404, 'USER_NOT_FOUND', 'Ese jugador ya no existe.');
+  }
+  return result;
 }
 
 async function registerFriendCode(uid, friendCode) {
@@ -337,10 +453,37 @@ async function registerFriendCode(uid, friendCode) {
   return result;
 }
 
+async function registerNotificationToken(uid, token) {
+  if (typeof token !== 'string' || token.trim().length < 20 || token.length > 4096) {
+    throw new ApiError(
+      400,
+      'INVALID_NOTIFICATION_TOKEN',
+      'El token de notificaciones no es válido.',
+    );
+  }
+  return userRepository.registerNotificationToken(uid, token.trim());
+}
+
+async function removeNotificationToken(uid, token) {
+  if (typeof token !== 'string' || token.trim().length < 20 || token.length > 4096) {
+    throw new ApiError(
+      400,
+      'INVALID_NOTIFICATION_TOKEN',
+      'El token de notificaciones no es válido.',
+    );
+  }
+  await userRepository.removeNotificationTokens(uid, [token.trim()]);
+  return { removed: true };
+}
+
 async function updatePresence(uid, input) {
   const state = input?.state || 'online';
   const activity = input?.activity || 'En el menú';
-  return await userRepository.updatePresence(uid, { state, activity });
+  const result = await userRepository.updatePresence(uid, { state, activity });
+  broadcastPresence(uid, result.presence).catch((error) => {
+    console.error(`No se pudo notificar la presencia uid=${uid}:`, error);
+  });
+  return result;
 }
 
 /// Elimina la cuenta por completo: datos en Firestore y la cuenta de
@@ -361,12 +504,17 @@ module.exports = {
   normalizeProfile,
   syncProfile,
   getFriends,
+  sendDailyGift,
   getFriendRequests,
   sendFriendRequest,
   acceptFriendRequest,
   rejectFriendRequest,
   removeFriend,
+  blockUser,
+  reportUser,
   updatePresence,
   registerFriendCode,
+  registerNotificationToken,
+  removeNotificationToken,
   deleteAccount,
 };

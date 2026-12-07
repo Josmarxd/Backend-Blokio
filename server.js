@@ -79,6 +79,10 @@ app.use('/api', (req, res, next) => {
 
 app.use(express.json({ limit: '64kb' }));
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use('/api', (req, res, next) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  next();
+});
 app.use('/api', routes);
 app.use('/api', (req, res, next) => {
   const error = new Error('Ruta de API no encontrada.');

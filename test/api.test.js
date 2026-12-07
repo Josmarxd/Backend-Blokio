@@ -15,12 +15,17 @@ test('protects writes and private profile routes with Firebase authentication', 
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ score: 100, level: 1 }),
     });
+    const giftResponse = await fetch(
+      `${baseUrl}/api/users/friends/friend-uid/gift`,
+      { method: 'POST' },
+    );
     const invalidTimeframeResponse = await fetch(
       `${baseUrl}/api/leaderboard?timeframe=monthly`,
     );
 
     assert.equal(profileResponse.status, 401);
     assert.equal(scoreResponse.status, 401);
+    assert.equal(giftResponse.status, 401);
     assert.equal(invalidTimeframeResponse.status, 400);
   } finally {
     await new Promise((resolve, reject) => {

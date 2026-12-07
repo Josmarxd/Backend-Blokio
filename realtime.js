@@ -1,5 +1,6 @@
 const { WebSocketServer } = require('ws');
 const { auth, db } = require('./config/firestore');
+const { isPresenceOnline } = require('./utils/presence');
 
 /// Conexiones autenticadas por UID. Cada UID puede tener varios dispositivos.
 const socketsByUid = new Map();
@@ -17,6 +18,68 @@ function send(ws, payload) {
     ws.send(JSON.stringify(payload));
   } catch (_) {
     // El socket se limpia en el evento 'close'.
+  }
+}
+
+async function broadcastPresence(uid, presence) {
+  const friendsSnapshot = await db
+    .collection('users')
+    .doc(uid)
+    .collection('friends')
+    .get();
+  const payload = {
+    type: 'friend_presence',
+    uid,
+    presence: isPresenceOnline(presence) ? presence.state || 'online' : 'offline',
+    customActivity: isPresenceOnline(presence)
+      ? presence.activity || 'En línea'
+      : null,
+    lastSeen: presence.lastActiveAt?.toDate?.()
+      ? presence.lastActiveAt.toDate().toISOString()
+      : presence.lastActiveAt
+        ? new Date(presence.lastActiveAt).toISOString()
+        : new Date().toISOString(),
+  };
+
+  for (const friendDoc of friendsSnapshot.docs) {
+    const targets = socketsByUid.get(friendDoc.id);
+    if (!targets) continue;
+    for (const ws of targets) send(ws, payload);
+  }
+}
+
+function broadcastGift(uid, gift) {
+  const targets = socketsByUid.get(uid);
+  if (!targets) return;
+  for (const ws of targets) {
+    send(ws, { type: 'friend_gift', ...gift });
+  }
+}
+
+async function markOfflineAfterDisconnect(uid) {
+  if (socketsByUid.has(uid)) return;
+  const userRef = db.collection('users').doc(uid);
+  const snapshot = await userRef.get();
+  if (!snapshot.exists || snapshot.data().presence?.state === 'offline') return;
+
+  const lastActiveAt = new Date();
+  await userRef.set(
+    {
+      presence: {
+        state: 'offline',
+        activity: 'Desconectado',
+        lastActiveAt,
+      },
+      updatedAt: lastActiveAt,
+    },
+    { merge: true },
+  );
+  if (!socketsByUid.has(uid)) {
+    await broadcastPresence(uid, {
+      state: 'offline',
+      activity: 'Desconectado',
+      lastActiveAt,
+    });
   }
 }
 
@@ -84,7 +147,25 @@ function attachRealtime(server) {
     perMessageDeflate: false, // menos latencia en mensajes pequeños
   });
 
+  const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws.isAlive === false) {
+        ws.terminate();
+        continue;
+      }
+      ws.isAlive = false;
+      ws.ping();
+    }
+  }, 30000);
+  heartbeat.unref();
+  wss.on('close', () => clearInterval(heartbeat));
+
   wss.on('connection', async (ws, request) => {
+    ws.isAlive = true;
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
+
     let token = '';
     try {
       const url = new URL(request.url, 'http://localhost');
@@ -100,6 +181,7 @@ function attachRealtime(server) {
       ws.close(4001, 'UNAUTHENTICATED');
       return;
     }
+    if (ws.readyState !== ws.OPEN) return;
 
     let set = socketsByUid.get(uid);
     if (!set) {
@@ -108,7 +190,7 @@ function attachRealtime(server) {
     }
     set.add(ws);
     send(ws, { type: 'ready', uid });
-    console.log(`[RUSH WS] conectado uid=${uid}`);
+    console.log(`[WS] conectado uid=${uid}`);
 
     const lastDragAt = { value: 0 };
 
@@ -124,9 +206,17 @@ function attachRealtime(server) {
       }
     });
 
+    let cleanedUp = false;
     const cleanup = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       set.delete(ws);
-      if (set.size === 0) socketsByUid.delete(uid);
+      if (set.size === 0) {
+        socketsByUid.delete(uid);
+        markOfflineAfterDisconnect(uid).catch((error) => {
+          console.error(`No se pudo marcar offline uid=${uid}:`, error);
+        });
+      }
     };
     ws.on('close', cleanup);
     ws.on('error', cleanup);
@@ -159,4 +249,10 @@ function broadcastRoom(room) {
   }
 }
 
-module.exports = { attachRealtime, setRoomSerializer, broadcastRoom };
+module.exports = {
+  attachRealtime,
+  setRoomSerializer,
+  broadcastRoom,
+  broadcastPresence,
+  broadcastGift,
+};

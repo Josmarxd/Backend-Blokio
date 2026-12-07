@@ -8,6 +8,11 @@ class RushController extends BaseController {
       username: req.body.username || req.authUser.name || 'Jugador',
       avatarIndex: req.body.avatarIndex ?? 0,
       copas: req.body.copas ?? 0,
+      themeIndex: req.body.themeIndex,
+      blockSkinIndex: req.body.blockSkinIndex,
+      dialogueSkinIndex: req.body.dialogueSkinIndex,
+      backgroundIndex: req.body.backgroundIndex,
+      languageCode: req.body.languageCode,
     }),
   }));
 
@@ -20,6 +25,11 @@ class RushController extends BaseController {
       fromUid: req.authUser.uid,
       fromUsername: req.body.fromUsername || 'Jugador',
       fromAvatarIndex: req.body.fromAvatarIndex ?? 0,
+      fromThemeIndex: req.body.themeIndex,
+      fromBlockSkinIndex: req.body.blockSkinIndex,
+      fromDialogueSkinIndex: req.body.dialogueSkinIndex,
+      fromBackgroundIndex: req.body.backgroundIndex,
+      fromLanguageCode: req.body.languageCode,
       toUid: req.body.toUid,
     }),
   }));
@@ -39,6 +49,13 @@ class RushController extends BaseController {
       req.body.accept === true,
       req.body.username,
       req.body.avatarIndex,
+      {
+        blockSkinIndex: req.body.blockSkinIndex,
+        dialogueSkinIndex: req.body.dialogueSkinIndex,
+        backgroundIndex: req.body.backgroundIndex,
+        themeIndex: req.body.themeIndex,
+        languageCode: req.body.languageCode,
+      },
     ),
   }));
 
@@ -59,6 +76,7 @@ class RushController extends BaseController {
       req.params.roomId,
       req.authUser.uid,
       req.body.text,
+      req.body.messageId,
     ),
   }));
 

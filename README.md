@@ -32,7 +32,8 @@ Para desplegar en producción sigue `../DEPLOY.md` (Cloud Run + `--dart-define=A
 - `POST /api/leaderboard/submit`: envía `{ "score": 1200, "level": 4, "username": "Blokio" }`; `username` es opcional y debe tener entre 1 y 24 caracteres.
 - `GET /api/users/me`: obtiene el perfil autenticado.
 - `PUT /api/users/me/sync`: sincroniza `profile`, `progress`, `inventory` y `settings`. Incluye `revision` al actualizar un perfil existente para detectar cambios concurrentes.
-- `GET /api/users/friends`: lista de amigos reales.
+- `GET /api/users/friends`: lista de amigos reales e indica si ya enviaste el regalo diario.
+- `POST /api/users/friends/:friendId/gift`: entrega 15 monedas al amigo una vez por día UTC.
 - `GET /api/users/friends/requests`: solicitudes entrantes y salientes.
 - `POST /api/users/friends/request`: envía `{ "query": "BLK-XXXX" }` (código o nombre).
 - `PUT /api/users/friends/request/:id/accept` / `DELETE /api/users/friends/request/:id`: aceptar o rechazar.
@@ -43,6 +44,8 @@ Para desplegar en producción sigue `../DEPLOY.md` (Cloud Run + `--dart-define=A
 - `/api/rush/*`: BLOKIO RUSH (emparejamiento, invitaciones, sala, bombas, mensajes, ranking).
 
 Si la app se cierra durante una partida RUSH, guarda localmente la sala y el UID para reanudarla al volver con la misma cuenta. El servidor permite hasta 120 segundos sin conexión antes de declarar abandono; esta recuperación requiere que el backend siga accesible.
+
+En BLOKIO RUSH, un turno vencido sin colocar bloque resta 0.5 puntos (sin bajar de cero); las puntuaciones de partida admiten medios puntos.
 
 Las rutas privadas requieren `Authorization: Bearer <Firebase ID token>`. El UID se obtiene del token verificado por Firebase Admin, nunca del cuerpo de la petición. El primer envío puede crear el perfil; la app debe leer la revisión vigente antes de sincronizaciones posteriores.
 

@@ -1,6 +1,12 @@
 const { db } = require('../config/firestore');
+const crypto = require('crypto');
 const ApiError = require('../utils/api-error');
 const { setRoomSerializer, broadcastRoom } = require('../realtime');
+const pushNotificationService = require('./push-notification.service');
+const {
+  applyTimeoutPenalty,
+  TIMEOUT_SCORE_PENALTY,
+} = require('../utils/rush-score');
 
 const rushRooms = db.collection('rush_rooms');
 const rushQueue = db.collection('rush_matchmaking');
@@ -21,6 +27,8 @@ const ABANDON_MS = 120000;
 // Las pantallas calculan la cuenta contra `startsAt`, así que la intro termina
 // EXACTAMENTE cuando empieza el turno y el primer jugador tiene sus 7 s.
 const INTRO_MS = 3500;
+// Aviso previo de la bomba automática: cuenta 3-2-1 con la zona marcada.
+const BOMB_WARN_MS = 3000;
 
 // Debe coincidir con el orden de BlockShape.all en Flutter (lib/core/models/block_shape.dart).
 const SHAPES = [
@@ -52,6 +60,154 @@ function newHand() {
   return [randomPieceId(), randomPieceId(), randomPieceId()];
 }
 
+/** PRNG determinista (mulberry32): misma semilla → misma secuencia. */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function next() {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Mano número `index` de la sala. AMBOS jugadores reciben exactamente la misma
+ * secuencia de manos (la 1ª de cada uno es igual, la 2ª también, etc.), así
+ * nadie tiene "mejor suerte" con las piezas: solo cuenta lo que juega.
+ */
+function handAt(seed, index) {
+  const rng = mulberry32((seed ^ Math.imul(index + 1, 0x9e3779b1)) >>> 0);
+  return [0, 1, 2].map(() => Math.floor(rng() * SHAPES.length));
+}
+
+/** Borra el área 3x3 alrededor de (row, col) y devuelve las celdas rotas. */
+function clearArea(board, centerRow, centerCol) {
+  const cleared = [];
+  for (
+    let r = Math.max(0, centerRow - 1);
+    r <= Math.min(BOARD_SIZE - 1, centerRow + 1);
+    r++
+  ) {
+    for (
+      let c = Math.max(0, centerCol - 1);
+      c <= Math.min(BOARD_SIZE - 1, centerCol + 1);
+      c++
+    ) {
+      if (board[r][c] !== 0) cleared.push({ r, c, v: board[r][c] });
+      board[r][c] = 0;
+    }
+  }
+  return cleared;
+}
+
+/**
+ * Elige el centro 3x3 de la bomba. Prefiere zonas donde, tras explotar, al
+ * jugador atascado le quepa al menos una pieza; entre ellas elige al azar una
+ * de las 4 más cargadas. Si ninguna libera espacio, usa las más cargadas.
+ */
+function pickRescueCenter(board, player) {
+  const candidates = [];
+  for (let r = 1; r <= BOARD_SIZE - 2; r++) {
+    for (let c = 1; c <= BOARD_SIZE - 2; c++) {
+      let filled = 0;
+      for (let dr = -1; dr <= 1; dr++) {
+        for (let dc = -1; dc <= 1; dc++) {
+          if (board[r + dr][c + dc] !== 0) filled++;
+        }
+      }
+      let unlocks = false;
+      if (player) {
+        const copy = board.map((row) => row.slice());
+        clearArea(copy, r, c);
+        unlocks = hasAnyPlacement(copy, player);
+      }
+      candidates.push({ r, c, filled, unlocks, tie: Math.random() });
+    }
+  }
+  const useful = candidates.filter((x) => x.unlocks);
+  const pool = useful.length > 0 ? useful : candidates;
+  pool.sort((a, b) => b.filled - a.filled || a.tie - b.tie);
+  const top = pool.slice(0, 4);
+  return top[Math.floor(Math.random() * top.length)];
+}
+
+/**
+ * BOMBA AUTOMÁTICA con aviso. Si a quien empieza su turno no le cabe ninguna
+ * pieza, se programa una bomba en una zona aleatoria: ambos jugadores ven la
+ * zona marcada con una cuenta 3-2-1 y luego explota sola (ver fireBomb). El
+ * jugador no pierde tiempo de turno durante el aviso.
+ */
+function maybeScheduleBomb(room, uid, now, attempt = 1) {
+  const player = room.players[uid];
+  if (!player || room.status !== 'active') return false;
+  if (hasAnyPlacement(room.board, player)) return false;
+  const center = pickRescueCenter(room.board, player);
+  room.pendingBomb = {
+    id: `${room.turnNumber}_${uid}_${now.getTime()}`,
+    uid,
+    kind: 'auto',
+    row: center.r,
+    col: center.c,
+    attempt,
+    warnAt: now,
+    fireAt: new Date(now.getTime() + BOMB_WARN_MS),
+  };
+  const turnEnd = asDate(room.turnExpiresAt);
+  if (turnEnd) {
+    room.turnExpiresAt = new Date(turnEnd.getTime() + BOMB_WARN_MS);
+  }
+  room.boardVersion = (room.boardVersion || 1) + 1;
+  return true;
+}
+
+/** Hace explotar la bomba programada (cuando venció su aviso). */
+function fireBomb(room, now) {
+  const pending = room.pendingBomb;
+  if (!pending) return;
+  const cleared = clearArea(room.board, pending.row, pending.col);
+  room.lastBomb = {
+    id: pending.id,
+    uid: pending.uid,
+    kind: 'auto',
+    row: pending.row,
+    col: pending.col,
+    cleared,
+    at: now,
+  };
+  room.pendingBomb = null;
+  room.dragPreview = null;
+  room.boardVersion = (room.boardVersion || 1) + 1;
+
+  // Si sigue sin caberle nada, otro intento (máximo 3 por turno).
+  const player = room.players[pending.uid];
+  const attempt = pending.attempt || 1;
+  if (
+    room.currentTurnUid === pending.uid &&
+    player &&
+    !hasAnyPlacement(room.board, player) &&
+    attempt < 3
+  ) {
+    maybeScheduleBomb(room, pending.uid, now, attempt + 1);
+  }
+}
+
+/** Temporizador en el servidor para que explote justo al vencer el aviso. */
+const bombTimers = new Map();
+function scheduleBombTimer(roomId, pending) {
+  if (!pending || bombTimers.has(pending.id)) return;
+  const fireAt = asDate(pending.fireAt);
+  if (!fireAt) return;
+  const delay = Math.max(0, fireAt.getTime() - Date.now()) + 60;
+  const timer = setTimeout(() => {
+    bombTimers.delete(pending.id);
+    // withRoom resuelve los temporizadores del servidor (incluida la bomba).
+    withRoom(roomId, pending.uid, null).catch(() => {});
+  }, delay);
+  bombTimers.set(pending.id, timer);
+}
+
 function roomIdFor(prefix) {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -63,7 +219,24 @@ function asDate(value) {
   return new Date(value);
 }
 
-function newPlayer({ uid, username, avatarIndex, copas, rushPoints }) {
+function presentationIndex(value, maximum) {
+  return Number.isInteger(value) && value >= 0 && value <= maximum
+    ? value
+    : 0;
+}
+
+function newPlayer({
+  uid,
+  username,
+  avatarIndex,
+  copas,
+  rushPoints,
+  themeIndex,
+  blockSkinIndex,
+  dialogueSkinIndex,
+  backgroundIndex,
+  languageCode,
+}) {
   const now = new Date();
   const validCopas = Number.isInteger(copas)
     ? copas
@@ -74,12 +247,20 @@ function newPlayer({ uid, username, avatarIndex, copas, rushPoints }) {
     uid,
     username: username || 'Jugador',
     avatarIndex: Number.isInteger(avatarIndex) ? avatarIndex : 0,
+    themeIndex: presentationIndex(themeIndex, 11),
+    blockSkinIndex: presentationIndex(blockSkinIndex, 5),
+    dialogueSkinIndex: presentationIndex(dialogueSkinIndex, 5),
+    backgroundIndex: presentationIndex(backgroundIndex, 5),
+    languageCode: ['en', 'es', 'pt', 'fr'].includes(languageCode)
+      ? languageCode
+      : 'es',
     copas: validCopas,
     score: 0,
     bombsRemaining: 2,
     linesCleared: 0,
     combo: 0,
     hand: newHand(),
+    handIndex: 0,
     handUsed: [false, false, false],
     lastSeenAt: now,
     joinedAt: null,
@@ -94,9 +275,22 @@ function buildRoom({ player1, player2, isPrivate, roomId }) {
   // hayan conectado. Así nadie tiene desventaja de tiempo si uno entra antes.
   const p1 = newPlayer(player1);
   const p2 = newPlayer(player2);
+  // Misma secuencia de piezas para AMBOS jugadores (partida justa).
+  // La semilla es NUEVA en cada partida: las piezas iniciales cambian siempre
+  // (una partida A-T-B, la siguiente S-K-Y), pero dentro de la partida los dos
+  // jugadores reciben exactamente la misma secuencia.
+  const pieceSeed = crypto.randomBytes(4).readUInt32BE(0);
+  p1.hand = handAt(pieceSeed, 0);
+  p2.hand = handAt(pieceSeed, 0);
+  console.log(
+    `[RUSH] sala ${roomId} semilla=${pieceSeed} mano inicial=${p1.hand.join(',')}`,
+  );
   return {
     roomId,
+    pieceSeed,
     isPrivate: !!isPrivate,
+    themeIndex: p1.themeIndex,
+    backgroundIndex: p1.backgroundIndex,
     createdAt: now,
     startsAt: null,
     players: {
@@ -122,6 +316,7 @@ function buildRoom({ player1, player2, isPrivate, roomId }) {
     // Última jugada con las celdas EXACTAS que rompió (incluye la pieza recién
     // colocada). El cliente la usa para animar la explosión completa.
     lastMove: null,
+    pendingBomb: null,
   };
 }
 
@@ -138,6 +333,7 @@ function finishRoom(room, { winnerUid = null, reason, now }) {
   const isTie = nobodyScored || !winnerUid;
 
   room.status = 'finished';
+  room.pendingBomb = null;
   room.finishedAt = now;
   room.result = {
     winnerUid: isTie ? null : winnerUid,
@@ -171,10 +367,10 @@ function opponentUidOf(room, uid) {
   return Object.keys(room.players).find((key) => key !== uid) || null;
 }
 
-function scoringFor(lines, comboAfterIncrement) {
-  // 1 línea = 1 punto. Las eliminaciones consecutivas del mismo jugador
-  // añaden 1 punto extra por combo.
-  return lines + (comboAfterIncrement > 1 ? 1 : 0);
+function scoringFor(lines) {
+  // Cada línea rota vale 1 punto; solo se suman 2+ puntos si se rompen
+  // 2 o más líneas juntas en la misma jugada.
+  return lines;
 }
 
 /**
@@ -230,28 +426,14 @@ function canPlace(board, shapeId, row, col) {
   return true;
 }
 
-function autoClearBoardCenter(room) {
-  // Limpia el centro del tablero para liberar espacio automáticamente.
-  const rStart = 2;
-  const cStart = 2;
-  for (let r = rStart; r <= rStart + 3; r++) {
-    for (let c = cStart; c <= cStart + 3; c++) {
-      room.board[r][c] = 0;
-    }
-  }
-  room.lastBomb = {
-    uid: room.currentTurnUid,
-    row: 3,
-    col: 3,
-    at: new Date(),
-  };
-  room.boardVersion = (room.boardVersion || 1) + 1;
-}
-
 function advanceTurn(room, now, reason = 'move') {
   const nextUid = opponentUidOf(room, room.currentTurnUid);
   if (!nextUid) return;
   const endedUid = room.currentTurnUid;
+  const timedOutPlayer = room.players[endedUid];
+  if (reason === 'timeout' && timedOutPlayer) {
+    timedOutPlayer.score = applyTimeoutPenalty(timedOutPlayer.score);
+  }
   // IMPORTANTE: el cambio de turno también sube la versión. Antes un cambio
   // por tiempo agotado no la subía y una respuesta vieja (de antes del
   // cambio) podía devolver el "es tu turno" al cliente → errores NOT_YOUR_TURN.
@@ -264,22 +446,23 @@ function advanceTurn(room, now, reason = 'move') {
     uid: endedUid,
     nextUid,
     reason,
+    penalty: reason === 'timeout' ? TIMEOUT_SCORE_PENALTY : 0,
     at: now,
   };
   room.turnStartedAt = now;
   room.turnExpiresAt = new Date(now.getTime() + TURN_MS);
 
-  // Si al siguiente jugador no le cabe ninguna pieza en el tablero,
-  // la bomba explota automáticamente en el tablero para liberar espacio.
-  const nextPlayer = room.players[nextUid];
-  if (nextPlayer && !hasAnyPlacement(room.board, nextPlayer)) {
-    autoClearBoardCenter(room);
-  }
+  // Si al siguiente jugador no le cabe ninguna pieza, la bomba se activa SOLA
+  // pero ANUNCIADA: zona marcada + cuenta 3-2-1 antes de explotar.
+  maybeScheduleBomb(room, nextUid, now);
 }
 
-function dealHandIfNeeded(player) {
+function dealHandIfNeeded(room, player) {
   if (player.handUsed.every(Boolean)) {
-    player.hand = newHand();
+    player.handIndex = (player.handIndex || 0) + 1;
+    player.hand = Number.isInteger(room.pieceSeed)
+      ? handAt(room.pieceSeed, player.handIndex)
+      : newHand(); // salas antiguas sin semilla
     player.handUsed = [false, false, false];
   }
 }
@@ -306,6 +489,10 @@ function serializePlayer(board, player, uid) {
     uid,
     username: player.username,
     avatarIndex: player.avatarIndex,
+    blockSkinIndex: player.blockSkinIndex || 0,
+    dialogueSkinIndex: player.dialogueSkinIndex || 0,
+    backgroundIndex: player.backgroundIndex || 0,
+    languageCode: player.languageCode || 'es',
     copas: player.copas || 0,
     score: player.score,
     bombsRemaining: player.bombsRemaining,
@@ -325,6 +512,8 @@ function serializeResult(room, uid) {
   if (!me || !opponent) return null;
   const isWin = room.result.winnerUid === uid;
   const isTie = !!room.result.isTie;
+  const countsForRanking = !room.isPrivate;
+  const earned = !countsForRanking || isTie ? 0 : isWin ? 2 : -1;
   return {
     ...room.result,
     myScore: me.score,
@@ -335,8 +524,8 @@ function serializeResult(room, uid) {
     opponentAvatarIndex: opponent.avatarIndex,
     isWin,
     isTie,
-    rankingPoints: isTie ? 0 : isWin ? 2 : -1,
-    copasEarned: isTie ? 0 : isWin ? 2 : -1,
+    rankingPoints: earned,
+    copasEarned: earned,
   };
 }
 
@@ -377,6 +566,8 @@ function buildClientState(room, uid, now) {
     isPrivate: !!room.isPrivate,
     status: room.status,
     board: room.board,
+    themeIndex: room.themeIndex || 0,
+    backgroundIndex: room.backgroundIndex || 0,
     serverTime: now.toISOString(),
     startsAt: startsAt ? startsAt.toISOString() : now.toISOString(),
     gameEndsAt: (gameEndsAt || now).toISOString(),
@@ -399,6 +590,17 @@ function buildClientState(room, uid, now) {
     lastMessage: room.lastMessage || null,
     lastBomb: room.lastBomb || null,
     lastMove: room.lastMove || null,
+    pendingBomb: room.pendingBomb
+      ? {
+          id: room.pendingBomb.id,
+          uid: room.pendingBomb.uid,
+          kind: room.pendingBomb.kind || 'auto',
+          row: room.pendingBomb.row,
+          col: room.pendingBomb.col,
+          warnAt: asDate(room.pendingBomb.warnAt).toISOString(),
+          fireAt: asDate(room.pendingBomb.fireAt).toISOString(),
+        }
+      : null,
     result: room.status === 'finished' ? serializeResult(room, uid) : null,
   };
 }
@@ -454,6 +656,12 @@ async function withRoom(roomId, uid, mutate) {
     }
 
     if (room.status === 'active') {
+      // Bomba automática: explota cuando vence su aviso (3 s).
+      if (room.pendingBomb && now >= asDate(room.pendingBomb.fireAt)) {
+        fireBomb(room, now);
+        dirty = true;
+      }
+
       const gameEndsAt = asDate(room.gameExpiresAt);
       const turnEndsAt = asDate(room.turnExpiresAt);
 
@@ -552,12 +760,25 @@ async function withRoom(roomId, uid, mutate) {
     finalState = buildClientState(room, uid, now);
   });
 
+  if (roomSnapshot && roomSnapshot.pendingBomb) {
+    scheduleBombTimer(roomId, roomSnapshot.pendingBomb);
+  }
   if (shouldBroadcast) broadcastRoom(roomSnapshot);
   return finalState;
 }
 
 // ── MATCHMAKING MUNDIAL ──
-async function joinMatchmaking({ uid, username, avatarIndex, copas }) {
+async function joinMatchmaking({
+  uid,
+  username,
+  avatarIndex,
+  copas,
+  themeIndex,
+  blockSkinIndex,
+  dialogueSkinIndex,
+  backgroundIndex,
+  languageCode,
+}) {
   let payload = null;
   let createdRoom = null;
 
@@ -645,7 +866,17 @@ async function joinMatchmaking({ uid, username, avatarIndex, copas }) {
         roomId,
         isPrivate: false,
         player1: newPlayer(opponent),
-        player2: newPlayer({ uid, username, avatarIndex, copas: parsedCopas }),
+        player2: newPlayer({
+          uid,
+          username,
+          avatarIndex,
+          copas: parsedCopas,
+          themeIndex,
+          blockSkinIndex,
+          dialogueSkinIndex,
+          backgroundIndex,
+          languageCode,
+        }),
       });
       transaction.set(rushRooms.doc(roomId), room);
       createdRoom = room;
@@ -658,6 +889,11 @@ async function joinMatchmaking({ uid, username, avatarIndex, copas }) {
         avatarIndex: Number.isInteger(opponent.avatarIndex)
           ? opponent.avatarIndex
           : 0,
+        themeIndex: opponent.themeIndex || 0,
+        blockSkinIndex: opponent.blockSkinIndex || 0,
+        dialogueSkinIndex: opponent.dialogueSkinIndex || 0,
+        backgroundIndex: opponent.backgroundIndex || 0,
+        languageCode: opponent.languageCode || 'es',
         copas: opponent.copas || 0,
         queuedAt: asDate(opponent.queuedAt) || now,
         matched: true,
@@ -667,6 +903,13 @@ async function joinMatchmaking({ uid, username, avatarIndex, copas }) {
           uid,
           username: username || 'Jugador',
           avatarIndex: Number.isInteger(avatarIndex) ? avatarIndex : 0,
+          themeIndex: presentationIndex(themeIndex, 11),
+          blockSkinIndex: presentationIndex(blockSkinIndex, 5),
+          dialogueSkinIndex: presentationIndex(dialogueSkinIndex, 5),
+          backgroundIndex: presentationIndex(backgroundIndex, 5),
+          languageCode: ['en', 'es', 'pt', 'fr'].includes(languageCode)
+            ? languageCode
+            : 'es',
           copas: parsedCopas,
         },
         matchedAt: now,
@@ -685,6 +928,11 @@ async function joinMatchmaking({ uid, username, avatarIndex, copas }) {
           avatarIndex: Number.isInteger(opponent.avatarIndex)
             ? opponent.avatarIndex
             : 0,
+          themeIndex: opponent.themeIndex || 0,
+          blockSkinIndex: opponent.blockSkinIndex || 0,
+          dialogueSkinIndex: opponent.dialogueSkinIndex || 0,
+          backgroundIndex: opponent.backgroundIndex || 0,
+          languageCode: opponent.languageCode || 'es',
           copas: opponent.copas || 0,
         },
         state: buildClientState(room, uid, now),
@@ -697,6 +945,13 @@ async function joinMatchmaking({ uid, username, avatarIndex, copas }) {
       uid,
       username: username || 'Jugador',
       avatarIndex: Number.isInteger(avatarIndex) ? avatarIndex : 0,
+      themeIndex: presentationIndex(themeIndex, 11),
+      blockSkinIndex: presentationIndex(blockSkinIndex, 5),
+      dialogueSkinIndex: presentationIndex(dialogueSkinIndex, 5),
+      backgroundIndex: presentationIndex(backgroundIndex, 5),
+      languageCode: ['en', 'es', 'pt', 'fr'].includes(languageCode)
+        ? languageCode
+        : 'es',
       copas: parsedCopas,
       queuedAt: now,
       matched: false,
@@ -714,7 +969,17 @@ async function cancelMatchmaking(uid) {
 }
 
 // ── PARTIDAS PRIVADAS CON AMIGOS ──
-async function sendFriendInvite({ fromUid, fromUsername, fromAvatarIndex, toUid }) {
+async function sendFriendInvite({
+  fromUid,
+  fromUsername,
+  fromAvatarIndex,
+  fromThemeIndex,
+  fromBlockSkinIndex,
+  fromDialogueSkinIndex,
+  fromBackgroundIndex,
+  fromLanguageCode,
+  toUid,
+}) {
   if (!toUid) {
     throw new ApiError(400, 'INVALID_TARGET', 'Debes indicar a qué amigo invitas.');
   }
@@ -726,6 +991,13 @@ async function sendFriendInvite({ fromUid, fromUsername, fromAvatarIndex, toUid 
   if (!target.exists) {
     throw new ApiError(404, 'USER_NOT_FOUND', 'Ese jugador ya no existe.');
   }
+  const [blockedFrom, blockedTo] = await Promise.all([
+    users.doc(fromUid).collection('blocked_users').doc(toUid).get(),
+    users.doc(toUid).collection('blocked_users').doc(fromUid).get(),
+  ]);
+  if (blockedFrom.exists || blockedTo.exists) {
+    throw new ApiError(403, 'USER_BLOCKED', 'No puedes invitar a este jugador.');
+  }
 
   const inviteId = `inv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const now = new Date();
@@ -734,11 +1006,24 @@ async function sendFriendInvite({ fromUid, fromUsername, fromAvatarIndex, toUid 
     fromUid,
     fromUsername: fromUsername || 'Jugador',
     fromAvatarIndex: Number.isInteger(fromAvatarIndex) ? fromAvatarIndex : 0,
+    fromThemeIndex: presentationIndex(fromThemeIndex, 11),
+    fromBlockSkinIndex: presentationIndex(fromBlockSkinIndex, 5),
+    fromDialogueSkinIndex: presentationIndex(fromDialogueSkinIndex, 5),
+    fromBackgroundIndex: presentationIndex(fromBackgroundIndex, 5),
+    fromLanguageCode: ['en', 'es', 'pt', 'fr'].includes(fromLanguageCode)
+      ? fromLanguageCode
+      : 'es',
     toUid,
     status: 'pending',
     roomId: null,
     createdAt: now,
     expiresAt: new Date(now.getTime() + INVITE_TTL_MS),
+  });
+
+  await pushNotificationService.sendRushInvite({
+    toUid,
+    fromUsername,
+    inviteId,
   });
 
   return {
@@ -787,7 +1072,7 @@ async function getInvite(inviteId, uid) {
   };
 }
 
-async function respondInvite(inviteId, uid, accept, username, avatarIndex) {
+async function respondInvite(inviteId, uid, accept, username, avatarIndex, appearance = {}) {
   let result = null;
   let createdRoom = null;
 
@@ -836,8 +1121,13 @@ async function respondInvite(inviteId, uid, accept, username, avatarIndex) {
         uid: invite.fromUid,
         username: invite.fromUsername,
         avatarIndex: invite.fromAvatarIndex,
+        themeIndex: invite.fromThemeIndex,
+        blockSkinIndex: invite.fromBlockSkinIndex,
+        dialogueSkinIndex: invite.fromDialogueSkinIndex,
+        backgroundIndex: invite.fromBackgroundIndex,
+        languageCode: invite.fromLanguageCode,
       }),
-      player2: newPlayer({ uid, username, avatarIndex }),
+      player2: newPlayer({ uid, username, avatarIndex, ...appearance }),
     });
 
     transaction.set(rushRooms.doc(roomId), room);
@@ -899,14 +1189,14 @@ async function makeMove(roomId, uid, { row, col, slot }) {
     }
 
     player.handUsed[slotNumber] = true;
-    dealHandIfNeeded(player);
+    dealHandIfNeeded(room, player);
 
     const { count: lines, cells: clearedCells } = clearFullLines(room.board);
     room.boardVersion = (room.boardVersion || 1) + 1;
     room.dragPreview = null;
     if (lines > 0) {
-      player.combo = (player.combo || 0) + 1;
-      player.score += scoringFor(lines, player.combo);
+      player.combo = lines > 1 ? lines : 0;
+      player.score += scoringFor(lines);
       player.linesCleared = (player.linesCleared || 0) + lines;
     } else {
       player.combo = 0;
@@ -956,25 +1246,16 @@ async function useBomb(roomId, uid, { row, col }) {
     const rowNumber = Math.min(BOARD_SIZE - 1, Math.max(0, Number(row) || 0));
     const colNumber = Math.min(BOARD_SIZE - 1, Math.max(0, Number(col) || 0));
 
-    for (
-      let r = Math.max(0, rowNumber - 1);
-      r <= Math.min(BOARD_SIZE - 1, rowNumber + 1);
-      r++
-    ) {
-      for (
-        let c = Math.max(0, colNumber - 1);
-        c <= Math.min(BOARD_SIZE - 1, colNumber + 1);
-        c++
-      ) {
-        room.board[r][c] = 0;
-      }
-    }
+    const cleared = clearArea(room.board, rowNumber, colNumber);
 
     room.lastBomb = {
+      id: `${room.turnNumber}_${uid}_${now.getTime()}`,
       uid,
+      kind: 'bomb',
       row: rowNumber,
       col: colNumber,
-      at: new Date(),
+      cleared,
+      at: now,
     };
     room.boardVersion = (room.boardVersion || 1) + 1;
     room.dragPreview = null;
@@ -1030,7 +1311,7 @@ async function updateDragPreview(roomId, uid, { slot, row, col, x, y, clear }) {
   });
 }
 
-async function sendQuickMessage(roomId, uid, text) {
+async function sendQuickMessage(roomId, uid, text, messageId) {
   const clean = String(text || '').trim().slice(0, 80);
   if (!clean) {
     throw new ApiError(400, 'INVALID_MESSAGE', 'El mensaje está vacío.');
@@ -1041,6 +1322,11 @@ async function sendQuickMessage(roomId, uid, text) {
       id: `msg_${now.getTime()}_${Math.random().toString(36).slice(2, 6)}`,
       senderUid: uid,
       text: clean,
+      ...(Number.isInteger(Number(messageId)) &&
+      Number(messageId) >= 1 &&
+      Number(messageId) <= 8
+        ? { messageId: String(messageId) }
+        : {}),
       sentAt: now.toISOString(),
     };
     return true;
